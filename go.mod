@@ -127,4 +127,4 @@ require (
 	mvdan.cc/sh/v3 v3.10.0 // indirect
 )
 
-replace github.com/v0lka/sp4rk => github.com/zabbius/sp4rk v0.0.0-20261130071858-02f4085f141c
+replace github.com/v0lka/sp4rk => github.com/zabbius/sp4rk v0.0.0-20261201010041-538acf88ab8e
