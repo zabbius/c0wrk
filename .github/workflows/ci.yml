@@ -87,7 +87,7 @@ jobs:
           log="$RUNNER_TEMP/gotest-default.log"
           status=0
           go test -count=1 -v -skip '^TestStress' ./... >"$log" 2>&1 || status=$?
-          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[ \t])' "$log" || true
+          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[[:space:]])' "$log" || true
           exit "$status"
 
       - name: Test (Go probabilistic stress, required coverage)
@@ -184,7 +184,7 @@ jobs:
           log="$RUNNER_TEMP/gotest-default.log"
           status=0
           go test -count=1 -v -skip '^TestStress' ./... >"$log" 2>&1 || status=$?
-          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[ \t])' "$log" || true
+          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[[:space:]])' "$log" || true
           exit "$status"
 
       - name: Test (Go probabilistic stress, required coverage)
@@ -311,7 +311,7 @@ jobs:
           log="$RUNNER_TEMP/gotest-default.log"
           status=0
           go test -count=1 -v -skip '^TestStress' ./... >"$log" 2>&1 || status=$?
-          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[ \t])' "$log" || true
+          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[[:space:]])' "$log" || true
           exit "$status"
 
       - name: Test (Go probabilistic stress, required coverage)
