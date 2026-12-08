@@ -97,7 +97,8 @@ func TestCategoryContract(t *testing.T) {
 		"          log=\"$RUNNER_TEMP/gotest-default.log\"\n" +
 		"          status=0\n" +
 		"          go test -count=1 -v -skip '^TestStress' ./... >\"$log\" 2>&1 || status=$?"
-	compactLogFilter := "          grep -vE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[[:space:]])' \"$log\""
+	compactLogFilter := "          LC_ALL=C grep -avE '^( *--- PASS|=== (RUN|PAUSE|CONT|NAME)|PASS$|ok[[:space:]])' \"$log\""
+	compactRawTail := "            tail -n 120 \"$log\" | tr -d '\\000' || true"
 	compactExit := "          exit \"$status\""
 	for _, job := range []string{"linux", "macos", "windows"} {
 		t.Run(job, func(t *testing.T) {
@@ -109,7 +110,7 @@ func TestCategoryContract(t *testing.T) {
 			if next := regexp.MustCompile(`(?m)^ {2}[a-z]+:`).FindStringIndex(body); next != nil {
 				body = body[:next[0]]
 			}
-			for _, command := range []string{compactGoTest, compactLogFilter, compactExit, "run: go run ./internal/teststress", "if: ${{ !cancelled() }}"} {
+			for _, command := range []string{compactGoTest, compactLogFilter, compactRawTail, compactExit, "run: go run ./internal/teststress", "if: ${{ !cancelled() }}"} {
 				if !strings.Contains(body, command) {
 					t.Errorf("CI job %s lacks required driver %q", job, command)
 				}
@@ -141,7 +142,7 @@ func TestCILogFilterContract(t *testing.T) {
 		t.Fatalf("read ci.yml: %v", err)
 	}
 	ci := string(data)
-	const marker = `grep -vE '^(`
+	const marker = `LC_ALL=C grep -avE '^(`
 	start := strings.Index(ci, marker)
 	if start < 0 {
 		t.Fatal("CI default-test log filter is missing")
