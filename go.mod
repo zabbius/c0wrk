@@ -129,4 +129,4 @@ require (
 
 replace github.com/v0lka/fl1nt => github.com/zabbius/fl1nt v0.0.0-20261205093839-743537835004
 
-replace github.com/v0lka/sp4rk => github.com/zabbius/sp4rk v0.0.0-20261204041703-fc652e19a9fc
+replace github.com/v0lka/sp4rk => github.com/zabbius/sp4rk v0.0.0-20261206155638-b9b038c380f3
