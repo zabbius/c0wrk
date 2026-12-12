@@ -186,6 +186,8 @@ func (p *EventPersister) Persist(evt Event) {
 		}
 	case "skills_activated":
 		role = "status"
+	case "mcp_servers_activated":
+		role = "status"
 	case "agent_metrics":
 		role = "status"
 	case "step_todo_update":
@@ -206,7 +208,8 @@ func (p *EventPersister) Persist(evt Event) {
 		"session_archived", "session_unarchived",
 		"task_started",
 		"work_unit_settled",
-		"e2s_state":
+		"e2s_state",
+		"mcp_input":
 		// Transient — each event's durable source is named in its
 		// specs/contracts/event-catalog.md row; persisting would add one dead
 		// event_unknown card per event on reload.

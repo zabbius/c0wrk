@@ -17,11 +17,13 @@ import (
 	"github.com/v0lka/c0wrk/backend/project"
 	"github.com/v0lka/c0wrk/backend/session"
 	core "github.com/v0lka/c0wrk/core"
+	"github.com/v0lka/c0wrk/core/mcpinput"
 	"github.com/v0lka/c0wrk/core/toolmanager"
 	coretools "github.com/v0lka/c0wrk/core/tools"
 	"github.com/v0lka/fl1nt/agent"
 	"github.com/v0lka/fl1nt/safeio"
 	sdktools "github.com/v0lka/fl1nt/tools"
+	"github.com/v0lka/fl1nt/tools/mcp"
 
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -235,11 +237,136 @@ func (a *App) buildAskUserCallback(uiEmit func(session.Event)) coretools.AskUser
 		case resp := <-ch:
 			return resp, nil
 		case <-ctx.Done():
-			a.pendingAskUser.Delete(requestID)
+			// LoadAndDelete gates the abandonment on this arm actually owning
+			// the entry: a user answer that claimed it first already settled
+			// the prompt with its real decision.
+			if _, loaded := a.pendingAskUser.LoadAndDelete(requestID); loaded {
+				a.abandonPendingPrompt(sessionID, "ask_user", "request_id", requestID, session.HitlResolvedAskUser)
+			}
 			return coretools.AskUserResponse{}, ctx.Err()
 		case <-a.wailsCtx().Done():
 			a.pendingAskUser.Delete(requestID)
 			return coretools.AskUserResponse{}, a.wailsCtx().Err()
+		}
+	}
+}
+
+// buildMCPInputCallback returns the MRTR elicitation closure — the desktop
+// mcp_input bridge: an MCP server's form-mode question (surfaced by the
+// fl1nt raw tools/call round-trip loop) becomes a Wails mcp_input event and
+// a pending action, and the closure blocks until the frontend answers on
+// the mcp_input_response event, erroring cleanly when no UI or session
+// context is available. inputTimeout is the host-side budget the engine
+// seam deliberately leaves to the host (mcp.mrtr.input_timeout; the config
+// resolvers bound it). See specs/decisions/151-mrtr-elicitation-hitl.md.
+func (a *App) buildMCPInputCallback(uiEmit func(session.Event), inputTimeout time.Duration) mcp.ElicitationFunc {
+	return func(ctx context.Context, question mcp.ElicitationQuestion) (mcp.ElicitationAnswer, error) {
+		if a.wailsCtx() == nil {
+			return mcp.ElicitationAnswer{}, errors.New("mcp_input not available: no UI context")
+		}
+		sessionID := session.SessionIDFromContext(ctx)
+		if sessionID == "" {
+			return mcp.ElicitationAnswer{}, errors.New("mcp_input not available: no session context")
+		}
+
+		// The host binds the human-wait budget: the engine hands the caller's
+		// ctx through WITHOUT a per-leg deadline precisely so this wrap owns
+		// the timeout. A non-positive configured budget falls back to the
+		// mcpinput default rather than disarming the wait entirely (an
+		// unbounded hang is never the documented posture).
+		if inputTimeout <= 0 {
+			inputTimeout = mcpinput.DefaultInputTimeout
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, inputTimeout)
+		defer cancel()
+
+		requestID := uuid.New().String()
+		ch := make(chan mcp.ElicitationAnswer, 1)
+		payload := session.MCPInputPayload{
+			RequestID: requestID,
+			Server:    question.Server,
+			Message:   question.Message,
+			Schema:    string(question.RequestedSchema),
+		}
+		entry := &pendingMCPInputEntry{
+			ch:        ch,
+			sessionID: sessionID,
+			payload:   payload,
+		}
+		a.pendingMCPInput.Store(requestID, entry)
+		// Raw uiEmit (transient, like the ask_user prompt path): the event
+		// is chat-visible but not persisted — the resurfacing path after a
+		// reload is the GetPendingActions sweep, mirroring tool_confirm.
+		uiEmit(session.Event{SessionID: sessionID, Type: "mcp_input", Data: payload})
+
+		select {
+		case resp := <-ch:
+			return resp, nil
+		case <-waitCtx.Done():
+			// A delivered answer may already sit in the buffered channel:
+			// select picks uniformly among ready cases, so this Done arm can
+			// win even when an in-time answer is also ready — drain FIRST so
+			// that answer takes the direct return path. The drain is
+			// defense-in-depth, not the sole guard: an answer in the buffer
+			// implies the handler already claimed the entry (its order is
+			// validate → claim → deliver), so the CompareAndDelete below
+			// fails and the CAS-loss arm receives that unconditional send —
+			// either route returns the in-time answer, and the claim keeps
+			// hitl_resolved emitted ONCE, at the moment the pending entry is
+			// consumed (event-catalog contract).
+			select {
+			case resp := <-ch:
+				return resp, nil
+			default:
+			}
+			// DeadlineExceeded names the input timeout; anything else is the
+			// parent context (task cancel, app shutdown) and surfaces as-is.
+			if errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				// Claim the entry CAS-style so the settlement below fires from
+				// exactly one owner (the handler's own ownership gate). Losing
+				// the CAS means the handler claimed it in the drain window:
+				// its send is unconditional on the winning path
+				// (DeliverResponse into the just-drained cap-1 buffer) —
+				// receive and return that answer; its effective-action
+				// settlement already went out. The live parent ctx arms the
+				// (unreachable) escape should that invariant ever break.
+				if !a.pendingMCPInput.CompareAndDelete(requestID, entry) {
+					select {
+					case resp := <-ch:
+						return resp, nil
+					case <-ctx.Done():
+						return mcp.ElicitationAnswer{}, ctx.Err()
+					}
+				}
+				// The budget expired with the task still LIVE — no
+				// task-level event will fire, so the settlement broadcast is
+				// the only convergence for sibling surfaces (the prompt event
+				// is transient, a late answer hits the no-pending warn path
+				// and is dropped). The decision is empty — the prompt was
+				// consumed without a user answer (the hitl_resolved row's
+				// documented shape); the tool call itself carries the named
+				// timeout error.
+				uiEmit(session.Event{
+					SessionID: sessionID,
+					Type:      "hitl_resolved",
+					Data: session.HitlResolvedData{
+						Kind: session.HitlResolvedMCPInput,
+						ID:   requestID,
+					},
+				})
+				return mcp.ElicitationAnswer{}, fmt.Errorf("mcp_input timed out after %s", inputTimeout)
+			}
+			// LoadAndDelete gates the abandonment on this arm owning the
+			// entry (the parent ctx died — task cancel, not the input
+			// timeout, which settles above); mcp_input carries no persisted
+			// row, so the broadcast is the whole settlement.
+			if _, loaded := a.pendingMCPInput.LoadAndDelete(requestID); loaded {
+				a.abandonPendingPrompt(sessionID, "", "", requestID, session.HitlResolvedMCPInput)
+			}
+			return mcp.ElicitationAnswer{}, waitCtx.Err()
+		case <-a.wailsCtx().Done():
+			a.pendingMCPInput.Delete(requestID)
+			return mcp.ElicitationAnswer{}, a.wailsCtx().Err()
 		}
 	}
 }
@@ -339,7 +466,12 @@ func (g *goalSuggestionAdapter) ProposeGoalSuggestion(ctx context.Context, sessi
 		}
 		return resp.Decision == "accept", nil
 	case <-ctx.Done():
-		g.app.pendingGoalSuggestions.Delete(requestID)
+		// LoadAndDelete gates the abandonment on this arm owning the entry:
+		// a user answer that claimed it first already settled the prompt
+		// with its real decision.
+		if _, loaded := g.app.pendingGoalSuggestions.LoadAndDelete(requestID); loaded {
+			g.app.abandonPendingPrompt(sessionID, "goal_suggestion", "request_id", requestID, session.HitlResolvedGoalSuggestion)
+		}
 		return false, ctx.Err()
 	case <-g.ctx.Done():
 		g.app.pendingGoalSuggestions.Delete(requestID)
@@ -397,7 +529,12 @@ func (g *goalProposerAdapter) Propose(ctx context.Context, proposal coretools.Go
 			VerificationMode: resp.VerificationMode,
 		}, nil
 	case <-ctx.Done():
-		g.app.pendingGoalProposals.Delete(requestID)
+		// LoadAndDelete gates the abandonment on this arm owning the entry:
+		// a user answer that claimed it first already settled the prompt
+		// with its real decision.
+		if _, loaded := g.app.pendingGoalProposals.LoadAndDelete(requestID); loaded {
+			g.app.abandonPendingPrompt(sessionID, "goal_proposal", "request_id", requestID, session.HitlResolvedGoalProposal)
+		}
 		return coretools.GoalProposalResponse{}, ctx.Err()
 	case <-g.ctx.Done():
 		g.app.pendingGoalProposals.Delete(requestID)
@@ -451,7 +588,12 @@ func (a *App) buildPlanApprovalCallback(uiEmit func(session.Event)) coretools.Ap
 		case resp := <-ch:
 			return resp.Decision, resp.Feedback, nil
 		case <-ctx.Done():
-			a.pendingPlanApprovals.Delete(requestID)
+			// LoadAndDelete gates the abandonment on this arm owning the
+			// entry: a user answer that claimed it first already settled the
+			// prompt with its real decision.
+			if _, loaded := a.pendingPlanApprovals.LoadAndDelete(requestID); loaded {
+				a.abandonPendingPrompt(sessionID, "plan_review", "request_id", requestID, session.HitlResolvedPlanReview)
+			}
 			return "", "", ctx.Err()
 		case <-a.wailsCtx().Done():
 			a.pendingPlanApprovals.Delete(requestID)
@@ -525,7 +667,17 @@ func (a *App) buildConfirmCallback(uiEmit func(session.Event)) sdktools.ConfirmF
 		case resp := <-ch:
 			return resp, nil
 		case <-ctx.Done():
-			a.pendingConfirmations.Delete(requestID)
+			// LoadAndDelete gates the abandonment on this arm owning the
+			// entry: a user answer that claimed it first already settled the
+			// prompt with its real decision. tool_confirm carries no
+			// persisted row (transient, mirroring the persister), so the
+			// broadcast is the whole settlement.
+			if _, loaded := a.pendingConfirmations.LoadAndDelete(requestID); loaded {
+				// tool_confirm carries no persisted row, so role and
+				// matchField stay empty — the broadcast is the whole
+				// settlement (see abandonPendingPrompt).
+				a.abandonPendingPrompt(sessionID, "", "", requestID, session.HitlResolvedToolConfirm)
+			}
 			return sdktools.ConfirmDenyAndStop, ctx.Err()
 		case <-a.wailsCtx().Done():
 			a.pendingConfirmations.Delete(requestID)
@@ -541,6 +693,7 @@ func (a *App) buildStepLimitCallback(uiEmit func(session.Event)) agent.HITLHandl
 		ctx:              a.wailsCtx(),
 		pendingStepLimit: &a.pendingStepLimit,
 		uiEmit:           uiEmit,
+		app:              a,
 		resolver:         appStepLimitResolver{app: a},
 	}
 }
@@ -572,6 +725,9 @@ type stepLimitHITLAdapter struct {
 	ctx              context.Context
 	pendingStepLimit *sync.Map
 	uiEmit           func(session.Event)
+	// app carries the abandonment funnel for the task-cancel arm; set by
+	// buildStepLimitCallback and by hand-built test adapters alike.
+	app *App
 	// resolver, when non-nil, offers an autonomous silent-mode decision before
 	// the interactive prompt. See stepLimitResolver.
 	resolver stepLimitResolver
@@ -620,7 +776,13 @@ func (s *stepLimitHITLAdapter) OnStepLimit(ctx context.Context, currentStep, max
 	case resp := <-ch:
 		return resp, nil
 	case <-ctx.Done():
-		s.pendingStepLimit.Delete(requestID)
+		// LoadAndDelete gates the abandonment on this arm owning the entry:
+		// a user answer that claimed it first already settled the prompt
+		// with its real decision. The app check is a defensive nil-guard
+		// only — every construction site sets app.
+		if _, loaded := s.pendingStepLimit.LoadAndDelete(requestID); loaded && s.app != nil {
+			s.app.abandonPendingPrompt(sessionID, "step_limit", "request_id", requestID, session.HitlResolvedStepLimit)
+		}
 		return agent.StepLimitDeny, ctx.Err()
 	case <-s.ctx.Done():
 		s.pendingStepLimit.Delete(requestID)

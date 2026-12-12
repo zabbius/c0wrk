@@ -177,6 +177,31 @@ type AskUserPayload struct {
 	Questions []coretools.AskUserQuestion `json:"questions"`
 }
 
+// --- MCP input (MRTR elicitation) payloads ---
+
+// MCPInputPayload is sent when an MCP server answers a tools/call with
+// input_required and asks a form-mode elicitation question through the MRTR
+// round-trip loop (specs/decisions/151-mrtr-elicitation-hitl.md). One event
+// per question — the fl1nt seam calls the host once per elicitation request,
+// in the server's deterministic id order, blocking the tool call until the
+// user's answer arrives on the mcp_input_response event. Transient (the
+// persister skips it): the durable resurfacing path is the GetPendingActions
+// sweep, like tool_confirm.
+type MCPInputPayload struct {
+	RequestID string `json:"request_id"`
+	// Server is the asking MCP server's name, so one handler can attribute
+	// and render questions from many servers.
+	Server string `json:"server"`
+	// Message is the server's human-readable explanation of what is being
+	// asked and why (bounded to 8KiB by the fl1nt seam before this payload
+	// is built).
+	Message string `json:"message"`
+	// Schema is the JSON Schema of the expected answer, as raw JSON text
+	// (bounded to 64KiB by the fl1nt seam before this payload is built) —
+	// the form the frontend renders from.
+	Schema string `json:"schema"`
+}
+
 // --- Step limit payloads ---
 
 // StepLimitPayload is emitted when an agent reaches its tool call step limit
@@ -255,6 +280,7 @@ const (
 	HitlResolvedPlanReview     HitlResolvedKind = "plan_review"
 	HitlResolvedGoalProposal   HitlResolvedKind = "goal_proposal"
 	HitlResolvedGoalSuggestion HitlResolvedKind = "goal_suggestion"
+	HitlResolvedMCPInput       HitlResolvedKind = "mcp_input"
 )
 
 // HitlResolvedData is the typed Data payload for "hitl_resolved" events —
@@ -380,6 +406,14 @@ type CompactionFinishedEventData struct {
 // SkillsActivatedData is the typed Data payload for "skills_activated" events.
 type SkillsActivatedData struct {
 	Skills []string `json:"skills"`
+}
+
+// MCPServersActivatedData is the typed Data payload for
+// "mcp_servers_activated" events — the task's explicitly-mentioned MCP
+// servers allowed in its session context
+// (specs/contracts/event-catalog.md, "mcp_servers_activated").
+type MCPServersActivatedData struct {
+	Servers []string `json:"servers"`
 }
 
 // AgentMetricsData is the typed Data payload for "agent_metrics", emitted once

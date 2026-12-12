@@ -2,10 +2,11 @@
 
 import { useEffect } from 'react'
 import { onSessionEvent, reportDroppedEvent } from '@/api/runtime'
-import { isAskUserData, isStepLimitData, isTaskFailedResumableData, isPlanReviewReadyData, isHitlResolvedData } from '@/types/events'
+import { isAskUserData, isStepLimitData, isTaskFailedResumableData, isPlanReviewReadyData, isHitlResolvedData, isMCPInputData } from '@/types/events'
 import { useChatStore, selectSessionMessages } from '@/stores/chatStore'
 import { generateMessageId } from '@/lib/ids'
-import { handleAskUserEvent, handleStepLimitEvent, handlePlanReviewEvent, handleHitlResolvedEvent } from './hitlHandlers'
+import { sweepAbandonedHitlPrompts } from '@/lib/sessionRuntime'
+import { handleAskUserEvent, handleStepLimitEvent, handlePlanReviewEvent, handleHitlResolvedEvent, handleMCPInputEvent } from './hitlHandlers'
 
 export function useActionEvents(sessionId: string | null): void {
   useEffect(() => {
@@ -18,6 +19,18 @@ export function useActionEvents(sessionId: string | null): void {
       onSessionEvent(sessionId, 'ask_user', (data) => {
         if (!isAskUserData(data)) { reportDroppedEvent('ask_user', data); return }
         handleAskUserEvent(sessionId, data)
+      }),
+    )
+
+    // --- mcp_input (MRTR elicitation question, ADR-151) ---
+    // An MCP server's form-mode question blocks the tool call until answered
+    // on mcp_input_response. The payload is untrusted server-authored
+    // content; the handler stores it verbatim and the panel renders it as
+    // inert plain text.
+    cleanups.push(
+      onSessionEvent(sessionId, 'mcp_input', (data) => {
+        if (!isMCPInputData(data)) { reportDroppedEvent('mcp_input', data); return }
+        handleMCPInputEvent(sessionId, data)
       }),
     )
 
@@ -77,6 +90,9 @@ export function useActionEvents(sessionId: string | null): void {
         // overlay as 'failed' so every status dot repaints red live (sidebar
         // list, radar badge, radar dropdown) and the busy check protects it.
         useChatStore.getState().setUnfinishedTaskStatus(sessionId, 'failed')
+        // The failed run's pending HITL prompts are dead — settle whatever a
+        // missed abandonment broadcast left (mirrors task_cancelled/error).
+        sweepAbandonedHitlPrompts(sessionId)
       }),
     )
 

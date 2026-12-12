@@ -1243,6 +1243,18 @@ export namespace backend {
 	        this.is_focus = source["is_focus"];
 	    }
 	}
+	export class GoalDecisionResult {
+	    ok: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new GoalDecisionResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ok = source["ok"];
+	    }
+	}
 	export class GroupPolicyResponse {
 	    policy: string;
 	    blocklist: string[];
@@ -1500,6 +1512,7 @@ export namespace backend {
 	    tool_count: number;
 	    tools: string[];
 	    error?: string;
+	    protocol_version?: string;
 	    chat_mode: string;
 	    code_mode: string;
 	
@@ -1517,6 +1530,7 @@ export namespace backend {
 	        this.tool_count = source["tool_count"];
 	        this.tools = source["tools"];
 	        this.error = source["error"];
+	        this.protocol_version = source["protocol_version"];
 	        this.chat_mode = source["chat_mode"];
 	        this.code_mode = source["code_mode"];
 	    }
@@ -3606,6 +3620,24 @@ export namespace desktop {
 	        this.verification_mode = source["verification_mode"];
 	    }
 	}
+	export class PendingMCPInput {
+	    request_id: string;
+	    server: string;
+	    message: string;
+	    schema: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new PendingMCPInput(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.request_id = source["request_id"];
+	        this.server = source["server"];
+	        this.message = source["message"];
+	        this.schema = source["schema"];
+	    }
+	}
 	export class PendingAskUser {
 	    request_id: string;
 	    questions: tools.AskUserQuestion[];
@@ -3699,6 +3731,7 @@ export namespace desktop {
 	    step_limits: PendingStepLimit[];
 	    plan_approvals: PendingPlanApproval[];
 	    ask_user: PendingAskUser[];
+	    mcp_input: PendingMCPInput[];
 	    goal_proposals: PendingGoalProposal[];
 	    goal_suggestions: PendingGoalSuggestion[];
 	
@@ -3712,6 +3745,7 @@ export namespace desktop {
 	        this.step_limits = this.convertValues(source["step_limits"], PendingStepLimit);
 	        this.plan_approvals = this.convertValues(source["plan_approvals"], PendingPlanApproval);
 	        this.ask_user = this.convertValues(source["ask_user"], PendingAskUser);
+	        this.mcp_input = this.convertValues(source["mcp_input"], PendingMCPInput);
 	        this.goal_proposals = this.convertValues(source["goal_proposals"], PendingGoalProposal);
 	        this.goal_suggestions = this.convertValues(source["goal_suggestions"], PendingGoalSuggestion);
 	    }
@@ -3734,6 +3768,7 @@ export namespace desktop {
 		    return a;
 		}
 	}
+	
 	
 	
 	

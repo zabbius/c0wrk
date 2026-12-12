@@ -17,7 +17,7 @@
  * the next reload).
  */
 import type { PendingActionsResponse, SessionRuntimeStatus, WorkUnitSnapshot } from '@/api/chat'
-import { getSessionRuntimeStatus } from '@/api/chat'
+import { getSessionRuntimeStatus, resolveStalePrompt } from '@/api/chat'
 import { useChatStore, selectSessionMessages } from '@/stores/chatStore'
 import { useGoalStore } from '@/stores/goalStore'
 import type { ChatMessageUI, MessageType, WorkUnitBlockStatus } from '@/types/messages'
@@ -67,6 +67,43 @@ function resolveStaleHitlPrompts(sessionId: string): ChatMessageUI[] {
     }
   }
   return resolvedStale
+}
+
+/**
+ * Live backstop for a task's terminal transition (task_cancelled / error /
+ * task_failed_resumable): the backend's abandonment broadcast (an
+ * empty-decision hitl_resolved per dead prompt) normally retires the cards
+ * first, so this sweep resolves whatever a missed broadcast left — every
+ * unresolved HITL card of the session settles {resolved, stale}, the
+ * goal-store mirrors are cleared only for exactly those ids (a newer
+ * prompt's mirror is never wiped — the handleHitlResolvedEvent rule), and
+ * each resolution persists fire-and-forget so the reload never resurfaces
+ * it. Idempotent with the broadcast convergence: already-resolved cards are
+ * skipped. session_paused deliberately does NOT sweep — a live task owns its
+ * prompts (specs/domains/session-lifecycle.md).
+ */
+export function sweepAbandonedHitlPrompts(sessionId: string): ChatMessageUI[] {
+  const resolved = resolveStaleHitlPrompts(sessionId)
+  if (resolved.length === 0) return resolved
+  const goal = useGoalStore.getState()
+  for (const msg of resolved) {
+    const rid = typeof msg.metadata?.request_id === 'string' ? msg.metadata.request_id : undefined
+    if (msg.type === 'goal_proposal' && rid && goal.pendingProposal[sessionId]?.request_id === rid) {
+      goal.clearPendingProposal(sessionId)
+    } else if (msg.type === 'goal_suggestion' && rid && goal.pendingSuggestion[sessionId]?.request_id === rid) {
+      goal.clearPendingSuggestion(sessionId)
+    }
+    // mcp_input carries no persisted row (null field) — the in-memory settle
+    // is its whole lifecycle. tool_confirm's field (confirm_id) IS non-null,
+    // so its persist call fires too; the backend has no row for it and no-ops
+    // (harmless). The rest persists for real.
+    const field = stalePromptMatchField(msg.type)
+    const value = field !== null ? msg.metadata?.[field] : undefined
+    if (field !== null && typeof value === 'string') {
+      void resolveStalePrompt(sessionId, msg.type, field, value, { resolved: true, stale: true })
+    }
+  }
+  return resolved
 }
 
 /**
@@ -474,15 +511,26 @@ export function reconcilePendingActions(
   const pendingStepLimitIds = new Set(pending.step_limits.map(s => s.request_id))
   const pendingPlanReviewIds = new Set(pending.plan_approvals.map(p => p.request_id))
   const pendingAskUserIds = new Set(pending.ask_user.map(a => a.request_id))
+  const pendingMCPInputIds = new Set(pending.mcp_input.map(m => m.request_id))
 
   const resolvedStale: ChatMessageUI[] = []
 
   // Reconcile existing HITL messages: mark resolved if NOT in pending.
+  // mcp_input is transient (no persisted rows), but its live cards still need
+  // this branch: a card whose pending entry is gone was answered elsewhere
+  // (another surface) or drained (timeout / shutdown CANCEL) — leaving it
+  // unresolved would block the pending bar forever.
   for (const m of msgs) {
     if (m.metadata?.resolved === true) continue
     if (m.type === 'tool_confirm') {
       const cid = m.metadata?.confirm_id as string | undefined
       if (cid && !pendingConfirmIds.has(cid)) {
+        store.updateMessage(sessionId, m.id, { metadata: { ...m.metadata, resolved: true, stale: true } })
+        resolvedStale.push(m)
+      }
+    } else if (m.type === 'mcp_input') {
+      const rid = m.metadata?.request_id as string | undefined
+      if (rid && !pendingMCPInputIds.has(rid)) {
         store.updateMessage(sessionId, m.id, { metadata: { ...m.metadata, resolved: true, stale: true } })
         resolvedStale.push(m)
       }
@@ -604,6 +652,28 @@ export function reconcilePendingActions(
       metadata: {
         request_id: a.request_id,
         questions: a.questions,
+      } as Record<string, unknown>,
+      timestamp: Date.now(),
+    })
+  }
+
+  // MRTR elicitation questions (ADR-151) — transient, so this sweep is their
+  // ONLY reload resurfacing path (like the tool_confirm add-missing branch,
+  // but with no persisted twin at all). The card is built from the raw
+  // payload; MCPInputPanel renders it (untrusted plain text + schema form).
+  for (const m of pending.mcp_input) {
+    const id = `mcp-input-${m.request_id}`
+    if (existingIDs.has(id)) continue
+    store.addMessage(sessionId, {
+      id,
+      sessionId,
+      type: 'mcp_input',
+      content: m.message,
+      metadata: {
+        request_id: m.request_id,
+        server: m.server,
+        message: m.message,
+        schema: m.schema,
       } as Record<string, unknown>,
       timestamp: Date.now(),
     })

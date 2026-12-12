@@ -33,11 +33,12 @@ import { useChatStore } from '@/stores/chatStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useActiveSessionsStore } from '@/stores/activeSessionsStore'
 import { onSessionEvent, reportDroppedEvent } from '@/api/runtime'
-import { isToolConfirmData, isAskUserData, isStepLimitData, isPlanReviewReadyData, isGoalProposalData, isGoalStatusData, isGoalProgressData, isGoalVerdictData, isGoalSuggestionData, isHitlResolvedData } from '@/types/events'
+import { isToolConfirmData, isAskUserData, isMCPInputData, isStepLimitData, isPlanReviewReadyData, isGoalProposalData, isGoalStatusData, isGoalProgressData, isGoalVerdictData, isGoalSuggestionData, isHitlResolvedData } from '@/types/events'
 import type { SessionEventKey } from '@/types/events'
-import { handleToolConfirmEvent, handleAskUserEvent, handleStepLimitEvent, handlePlanReviewEvent, handleHitlResolvedEvent } from './events/hitlHandlers'
+import { handleToolConfirmEvent, handleAskUserEvent, handleMCPInputEvent, handleStepLimitEvent, handlePlanReviewEvent, handleHitlResolvedEvent } from './events/hitlHandlers'
 import { handleGoalProposalEvent, handleGoalStatusEvent, handleGoalProgressEvent, handleGoalVerdictEvent, handleGoalSuggestionEvent } from './events/goalHandlers'
 import { handleSessionPausedEvent, handleSessionResumedEvent } from './events/sessionLifecycleHandlers'
+import { sweepAbandonedHitlPrompts } from '@/lib/sessionRuntime'
 import { classifySessionEvent, notifySessionCue } from './events/useSoundEvents'
 import { playSound } from '@/lib/sound'
 
@@ -167,6 +168,9 @@ export function useBackgroundSessionWatcher(): void {
         // failure that stays resumable is followed by the task_failed_resumable
         // subscription below, which re-arms the overlay as 'failed'.
         useChatStore.getState().setUnfinishedTaskStatus(sessionId, '')
+        // The terminal run's pending HITL prompts are dead — settle whatever a
+        // missed abandonment broadcast left (mirrors useChatEvents).
+        sweepAbandonedHitlPrompts(sessionId)
       }
 
       cleanups.push(
@@ -180,6 +184,9 @@ export function useBackgroundSessionWatcher(): void {
           // a malformed one, still means the task stopped resumable).
           announceBackgroundCue(sessionId, 'task_failed_resumable', data)
           useChatStore.getState().setUnfinishedTaskStatus(sessionId, 'failed')
+          // The failed run's pending HITL prompts are dead — settle whatever a
+          // missed abandonment broadcast left (mirrors useChatEvents).
+          sweepAbandonedHitlPrompts(sessionId)
         }),
       )
 
@@ -223,6 +230,17 @@ export function useBackgroundSessionWatcher(): void {
           if (!isAskUserData(data)) { reportDroppedEvent('ask_user', data); return }
           announceBackgroundCue(sessionId, 'ask_user', data)
           handleAskUserEvent(sessionId, data)
+        }),
+      )
+      // mcp_input — an MCP server's elicitation question (ADR-151) blocks the
+      // tool call until the user answers. Without this listener the event is
+      // lost and the background session hangs (HITL parity with ask_user).
+      // The cue fires only after the payload validates, like every HITL kind.
+      cleanups.push(
+        onSessionEvent(sessionId, 'mcp_input', (data) => {
+          if (!isMCPInputData(data)) { reportDroppedEvent('mcp_input', data); return }
+          announceBackgroundCue(sessionId, 'mcp_input', data)
+          handleMCPInputEvent(sessionId, data)
         }),
       )
       cleanups.push(

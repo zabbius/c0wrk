@@ -1,18 +1,21 @@
 import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest'
-import { reconcileRuntimeStatus, reconcilePendingActions, refreshCompactionAvailability, stalePromptMatchField, applyRuntimeTaskFlags } from './sessionRuntime'
+import { reconcileRuntimeStatus, reconcilePendingActions, refreshCompactionAvailability, stalePromptMatchField, applyRuntimeTaskFlags, sweepAbandonedHitlPrompts } from './sessionRuntime'
 import { handleSessionPausedEvent, handleSessionResumedEvent } from '@/hooks/events/sessionLifecycleHandlers'
 import { useChatStore } from '@/stores/chatStore'
+import { selectSessionMessages } from '@/stores/chatStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useGoalStore } from '@/stores/goalStore'
 import type { ChatMessageUI } from '@/types/messages'
-import { getSessionRuntimeStatus } from '@/api/chat'
+import { getSessionRuntimeStatus, resolveStalePrompt } from '@/api/chat'
 import type { PendingActionsResponse } from '@/api/chat'
 
 // refreshCompactionAvailability calls the runtime-status RPC — stub it (the
 // module also re-exports window-touching wails wrappers, so a factory mock
-// keeps the node-env test free of the real module).
+// keeps the node-env test free of the real module). resolveStalePrompt is the
+// abandonment sweep's persist write — stubbed and asserted per test.
 vi.mock('@/api/chat', () => ({
   getSessionRuntimeStatus: vi.fn(),
+  resolveStalePrompt: vi.fn(async () => undefined),
 }))
 
 const SESSION = 'sess-1'
@@ -651,11 +654,32 @@ describe('reconcilePendingActions', () => {
       step_limits: [],
       plan_approvals: [],
       ask_user: [{ request_id: 'r1', questions: [{ question: 'Proceed?', options: [] }] }],
+      mcp_input: [],
       goal_proposals: [],
       goal_suggestions: [],
     } as unknown as PendingActionsResponse)
 
     expect(useChatStore.getState().activityStatus[SESSION]).toBe('Waiting for your response...')
+  })
+
+  it('resurfaces a pending mcp_input card from the sweep and resolves the stale one', () => {
+    // The prompt event is transient — the sweep is the only reload path, so
+    // a pending entry must re-add the card verbatim.
+    reconcilePendingActions(SESSION, {
+      ...EMPTY_PENDING,
+      mcp_input: [{ request_id: 'mi-1', server: 'weather', message: 'City?', schema: '{}' }],
+    } as PendingActionsResponse)
+    const added = selectSessionMessages(useChatStore.getState(), SESSION).find(m => m.id === 'mcp-input-mi-1')
+    expect(added).toBeDefined()
+    expect(added!.type).toBe('mcp_input')
+    expect(added!.metadata).toMatchObject({ request_id: 'mi-1', server: 'weather', message: 'City?', schema: '{}' })
+
+    // The pending entry is gone (answered elsewhere / timed out) → the card
+    // settles as stale instead of blocking the pending bar forever.
+    reconcilePendingActions(SESSION, EMPTY_PENDING)
+    const settled = selectSessionMessages(useChatStore.getState(), SESSION).find(m => m.id === 'mcp-input-mi-1')
+    expect(settled?.metadata?.resolved).toBe(true)
+    expect(settled?.metadata?.stale).toBe(true)
   })
 
   // After an app restart the in-memory pending maps are empty, so every
@@ -665,6 +689,7 @@ describe('reconcilePendingActions', () => {
     step_limits: [],
     plan_approvals: [],
     ask_user: [],
+    mcp_input: [],
     goal_proposals: [],
     goal_suggestions: [],
   }
@@ -987,5 +1012,70 @@ describe('reconcileRuntimeStatus → stale-snapshot guard for mirror flags', () 
 
     expect(useChatStore.getState().unfinishedTaskStatus[SESSION]).toBeUndefined()
     expect(useChatStore.getState().compacting[SESSION]).toBe(true)
+  })
+})
+
+describe('sweepAbandonedHitlPrompts', () => {
+  beforeEach(() => {
+    resetStore()
+    useGoalStore.setState({ pendingProposal: {}, pendingSuggestion: {} })
+    vi.mocked(resolveStalePrompt).mockClear()
+  })
+
+  it('resolves every unresolved HITL card stale and persists each id-carried kind', () => {
+    addMsg({ id: 'gp-1', type: 'goal_proposal', metadata: { request_id: 'r1', resolved: false } })
+    addMsg({ id: 'au-1', type: 'ask_user', metadata: { request_id: 'r2' } })
+    addMsg({ id: 'cf-1', type: 'tool_confirm', metadata: { confirm_id: 'c1' } })
+    addMsg({ id: 'mi-1', type: 'mcp_input', metadata: { request_id: 'r4' } })
+    addMsg({ id: 'keep-1', type: 'assistant', content: 'answer' })
+
+    const resolved = sweepAbandonedHitlPrompts(SESSION)
+
+    expect(resolved.map(m => m.id).sort()).toEqual(['au-1', 'cf-1', 'gp-1', 'mi-1'])
+    for (const m of sessionMessages()) {
+      if (m.type === 'assistant') continue
+      expect(m.metadata?.resolved, m.id).toBe(true)
+      expect(m.metadata?.stale, m.id).toBe(true)
+    }
+    const calls = vi.mocked(resolveStalePrompt).mock.calls
+    expect(calls.some(c => c[1] === 'goal_proposal' && c[3] === 'r1')).toBe(true)
+    expect(calls.some(c => c[1] === 'ask_user' && c[3] === 'r2')).toBe(true)
+    expect(calls.some(c => c[1] === 'tool_confirm' && c[3] === 'c1')).toBe(true)
+    // mcp_input carries no persisted row — the in-memory settle is its whole
+    // lifecycle; the persist must not fire for it.
+    expect(calls.some(c => c[1] === 'mcp_input')).toBe(false)
+  })
+
+  it('skips already-resolved cards (idempotent with the hitl_resolved convergence)', () => {
+    addMsg({ id: 'au-1', type: 'ask_user', metadata: { request_id: 'r2', resolved: true, decision: 'answered' } })
+
+    const resolved = sweepAbandonedHitlPrompts(SESSION)
+
+    expect(resolved).toHaveLength(0)
+    expect(vi.mocked(resolveStalePrompt)).not.toHaveBeenCalled()
+    const card = sessionMessages().find(m => m.id === 'au-1')!
+    expect(card.metadata?.stale).toBeUndefined()
+    expect(card.metadata?.decision).toBe('answered')
+  })
+
+  it('clears the goal mirror only for the abandoned prompt id', () => {
+    useGoalStore.getState().setPendingProposal(SESSION, { request_id: 'r1', session_id: SESSION, condition: 'c', verify: 'v' })
+    useGoalStore.getState().setPendingProposal('other-sess', { request_id: 'r9', session_id: 'other-sess', condition: 'c', verify: 'v' })
+    addMsg({ id: 'gp-1', type: 'goal_proposal', metadata: { request_id: 'r1', resolved: false } })
+
+    sweepAbandonedHitlPrompts(SESSION)
+
+    expect(useGoalStore.getState().pendingProposal[SESSION]).toBeUndefined()
+    // A NEWER prompt's mirror (or another session's) is never wiped.
+    expect(useGoalStore.getState().pendingProposal['other-sess']?.request_id).toBe('r9')
+  })
+
+  it('keeps a mirror that has moved on to a newer prompt id', () => {
+    useGoalStore.getState().setPendingSuggestion(SESSION, { request_id: 'new', session_id: SESSION, reason: 'why' })
+    addMsg({ id: 'gs-old', type: 'goal_suggestion', metadata: { request_id: 'old', resolved: false } })
+
+    sweepAbandonedHitlPrompts(SESSION)
+
+    expect(useGoalStore.getState().pendingSuggestion[SESSION]?.request_id).toBe('new')
   })
 })

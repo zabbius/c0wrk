@@ -268,6 +268,28 @@ describe('reconstructContent (via chatMessageToUI)', () => {
     expect(result.content).toBe('Skills activated: ')
   })
 
+  it('status mcp_servers_activated reconstructs human-readable text from raw JSON content', () => {
+    // Mirrors what backend/session/event_persister.go persists for an
+    // "mcp_servers_activated" event: role "status", raw JSON payload
+    // ({"servers":[...]}) as content.
+    const result = chatMessageToUI(makeMsg({
+      role: 'status',
+      content: '{"servers":["github"]}',
+      metadata: JSON.stringify({ servers: ['github'] }),
+    }))
+    // Must match the live useLifecycleEvents handler output exactly.
+    expect(result.content).toBe('Explicit used MCP: github')
+  })
+
+  it('status mcp_servers_activated joins multiple servers with commas', () => {
+    const result = chatMessageToUI(makeMsg({
+      role: 'status',
+      content: '{"servers":["filesystem","github"]}',
+      metadata: JSON.stringify({ servers: ['filesystem', 'github'] }),
+    }))
+    expect(result.content).toBe('Explicit used MCP: filesystem, github')
+  })
+
   it('status tools_assigned reconstructs human-readable text from raw JSON content', () => {
     // Mirrors what backend/session/event_persister.go persists for a
     // "tools_assigned" event: role "status", raw JSON payload as content.
@@ -1645,6 +1667,58 @@ describe('groupMessages — plan_review sinking', () => {
     const planReviews = result.items.filter(i => i.kind === 'plan_review')
     expect(planReviews).toHaveLength(2)
     expect((planReviews[planReviews.length - 1]! as { message: ChatMessageUI }).message.id).toBe('pr-2')
+  })
+})
+
+describe('groupMessages — mcp_input grouping', () => {
+  // The metadata shape handleMCPInputEvent writes (the mcp_input event's
+  // payload mirrored verbatim, ADR-151).
+  function makeUI(overrides: Partial<ChatMessageUI>): ChatMessageUI {
+    return {
+      id: 'mi-1',
+      sessionId: 'sess-1',
+      type: 'mcp_input',
+      content: 'Which city?',
+      metadata: {
+        request_id: 'req-1',
+        server: 'server-x',
+        message: 'Which city?',
+        schema: '{"type":"string","enum":["Copenhagen","Berlin"]}',
+      },
+      timestamp: Date.now(),
+      ...overrides,
+    }
+  }
+
+  it('renders the mcp_input prompt as exactly one mcp_input item', () => {
+    const result = groupMessages([makeUI({})])
+    const prompts = result.items.filter(i => i.kind === 'mcp_input')
+    expect(prompts).toHaveLength(1)
+    expect((prompts[0]! as { message: ChatMessageUI }).message.metadata?.request_id).toBe('req-1')
+  })
+
+  it('sinks an unresolved mcp_input card below later stream content', () => {
+    const result = groupMessages([
+      makeUI({}),
+      makeUI({ id: 'msg-after', type: 'assistant', content: 'Working on it...', metadata: {} }),
+    ])
+    const prompts = result.items.filter(i => i.kind === 'mcp_input')
+    expect(prompts).toHaveLength(1)
+    // The pending action stays visible at the very bottom while content
+    // streams in above it (the shared activeActions sinking discipline).
+    expect(result.items[result.items.length - 1]?.kind).toBe('mcp_input')
+  })
+
+  it('keeps a settled mcp_input card at its stream position', () => {
+    const result = groupMessages([
+      makeUI({ metadata: { resolved: true, decision: 'accept', answer: '"Copenhagen"' } }),
+      makeUI({ id: 'msg-after', type: 'assistant', content: 'Working on it...', metadata: {} }),
+    ])
+    const prompts = result.items.filter(i => i.kind === 'mcp_input')
+    expect(prompts).toHaveLength(1)
+    // A settled card is NOT sunk: it keeps its stream position and the later
+    // assistant message renders after it.
+    expect(result.items[result.items.length - 1]?.kind).toBe('assistant')
   })
 })
 
