@@ -125,3 +125,5 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 	mvdan.cc/sh/v3 v3.10.0 // indirect
 )
+
+replace github.com/v0lka/fl1nt => github.com/zabbius/fl1nt v0.0.0-20261220105142-2eff756174c0
