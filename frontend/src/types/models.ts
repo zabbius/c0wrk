@@ -390,7 +390,7 @@ export interface VectorIndexStatus {
   current_file?: string
   branch?: string
   /**
-   * The pass phase the status describes. Also `''`: the ADR-122 circuit
+   * The pass phase the status describes. Also `''`: the ADR-124 circuit
    * breaker's trip push (and every pull until a reset) carries the EMPTY
    * phase — a suspension is a pipeline verdict, not a pass report, so no
    * phase applies (specs/contracts/event-catalog.md, `vector_index:status`).
@@ -528,6 +528,26 @@ export interface VectorIndexDiagnosticsDump {
   bytes: number
   /** The goroutine dump hit its 512 KiB cap. */
   truncated: boolean
+}
+
+/**
+ * Result of the app-level "Collect diagnostics" action (DumpDiagnostics):
+ * one on-demand diagnostics bundle the backend wrote to disk — the
+ * all-goroutine stack dump plus a JSON snapshot of the running app (process
+ * and build facts, sessions, projects, MCP servers, the skill/agent catalog,
+ * the per-root vector registry). Available in No Project too.
+ */
+export interface DiagnosticsDump {
+  /** The bundle file the backend wrote (~/.c0wrk/diagnostics/). */
+  path: string
+  /** The bundle size in bytes. */
+  bytes: number
+  /** The goroutine dump hit its 512 KiB cap. */
+  truncated: boolean
+  /** Which writer produced the bundle: "rpc" (this action) or "signal"
+   *  (the SIGUSR1 handler). Typed loosely so a future trigger stays a valid
+   *  response instead of failing the shape guard. */
+  trigger: string
 }
 
 /**
@@ -696,10 +716,12 @@ export interface ConfigProviderFull {
 export interface ModelInfo {
   name: string
   /**
-   * Config key of the provider that exposes this model ("anthropic",
-   * "chatgpt", or a named openai_compatible provider). The composite value
-   * "provider/name" is the internal selector; the bare `name` is what is
-   * displayed to the user.
+   * Config key of the provider INSTANCE that exposes this model — a typed
+   * instance name (an llm.anthropic / llm.chatgpt / llm.kimi map key, e.g.
+   * "chatgpt" or a second account "work") or a named compatible provider.
+   * Instance names are unique across all five provider sections, so the
+   * composite value "provider/name" stays unambiguous; the bare `name` is
+   * what is displayed to the user.
    */
   provider: string
   family: string
@@ -713,11 +735,16 @@ export interface ModelInfo {
 
 export interface ConfigLLMResponse {
   default_model: string  // single, global, cross-provider
-  anthropic: ConfigProviderFull
+  /** Every provider section is a name→instance map: the typed families
+   *  (anthropic / chatgpt / kimi) carry named instances under their
+   *  section, the compatible sections are the operator-defined maps.
+   *  Instance names are unique across all five sections. The maps are
+   *  always non-nil on the wire (an empty section serializes {}). */
+  anthropic: Record<string, ConfigProviderFull>
   openai_compatible: Record<string, ConfigProviderFull>
   anthropic_compatible: Record<string, ConfigProviderFull>
-  chatgpt: ConfigProviderFull
-  kimi: ConfigProviderFull
+  chatgpt: Record<string, ConfigProviderFull>
+  kimi: Record<string, ConfigProviderFull>
   all_models: ModelInfo[]
   models_ready: boolean
   /** The persisted llm.service_models section (ADR-131): composite
@@ -884,6 +911,10 @@ export interface ConfigModelProfilesResponse {
 export interface ProviderConfigRequest {
   api_key?: string
   base_url?: string
+  /** Per-provider enabled-models list. The full-form save always transmits
+   *  the draft's list; the backend sentinel keeps the persisted list when
+   *  the field is absent (debounced partial saves must not silently drop
+   *  it), and an explicit [] clears it. */
   models?: string[]
   /** Per-provider TLS pin (ADR-054). Omitted = keep the persisted value
    *  (debounce-safe); a present value is applied verbatim, so '' clears the
@@ -1005,13 +1036,18 @@ export interface TLSCertificateResponse {
   fingerprint: string
 }
 
+/** Full-replacement payload of UpdateLLMConfig: every provider section is a
+ *  name→instance map mirroring ConfigLLMResponse. A section ABSENT from the
+ *  payload (undefined — dropped by JSON serialization) keeps the persisted
+ *  instances; a present map REPLACES the section wholesale — an instance
+ *  left out of the map is deleted, an empty map deletes the whole section. */
 export interface LLMFullConfigRequest {
   default_model?: string
-  anthropic?: ProviderConfigRequest
+  anthropic?: Record<string, ProviderConfigRequest>
   openai_compatible?: Record<string, ProviderConfigRequest>
   anthropic_compatible?: Record<string, ProviderConfigRequest>
-  chatgpt?: ProviderConfigRequest
-  kimi?: ProviderConfigRequest
+  chatgpt?: Record<string, ProviderConfigRequest>
+  kimi?: Record<string, ProviderConfigRequest>
   /** The llm.service_models section (ADR-131). Backend sentinel: a field
    *  ABSENT from the payload (undefined — dropped by JSON serialization)
    *  preserves the persisted pins; a present map REPLACES the section

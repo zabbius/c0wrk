@@ -257,6 +257,20 @@ func WorktreeEmbeddingCachePath(agentDir, projectID, name string) (string, error
 	return filepath.Join(storage, "embedding_cache"), nil
 }
 
+// LegacyWorktreeEmbeddingCacheDir returns the pre-containment-fix per-tree
+// cache CONTAINER — the `-worktrees` sibling of the checkout's cache dir.
+// Nothing derives a live cache root from it; the dead-worktree GC
+// (backend/vector_dead_worktrees.go) enumerates its entries as recorded
+// tree names and removes the empty container once no live tree references
+// it (ADR-165).
+func LegacyWorktreeEmbeddingCacheDir(agentDir, projectID string) string {
+	if projectID == "" {
+		return ""
+	}
+	projectCache := ProjectEmbeddingCachePath(agentDir, projectID)
+	return filepath.Join(filepath.Dir(projectCache), filepath.Base(projectCache)+"-worktrees")
+}
+
 // LegacyWorktreeEmbeddingCachePath returns the pre-containment-fix per-tree
 // cache location — a sibling of the checkout's cache dir that
 // core/vectorindex always refused, so entries there were never read or
@@ -269,11 +283,7 @@ func LegacyWorktreeEmbeddingCachePath(agentDir, projectID, name string) (string,
 	if err := ValidateManagedWorktreeName(name); err != nil {
 		return "", err
 	}
-	return filepath.Join(
-		filepath.Dir(ProjectEmbeddingCachePath(agentDir, projectID)),
-		filepath.Base(ProjectEmbeddingCachePath(agentDir, projectID))+"-worktrees",
-		name,
-	), nil
+	return filepath.Join(LegacyWorktreeEmbeddingCacheDir(agentDir, projectID), name), nil
 }
 
 // WorkspaceSegment is the workspace directory name ("Workspace" under the
@@ -308,9 +318,32 @@ func DeviceIDPath(agentDir string) string {
 	return filepath.Join(agentDir, "device_id")
 }
 
-// KimiAuthRegionRejectionPath returns the non-secret durable region-mismatch marker.
+// KimiAuthRegionRejectionPath returns the non-secret durable region-mismatch
+// marker of the pre-instances single kimi subscription.
 func KimiAuthRegionRejectionPath(agentDir string) string {
 	return filepath.Join(agentDir, "kimi_auth_region_rejection.json")
+}
+
+// KimiAuthRegionInstanceRejectionPath returns the per-instance durable
+// region-mismatch marker for kimi instance <instance>. The instance segment
+// feeds a filename, so it must match the provider-instance name contract
+// (ValidProviderInstanceName) — an invalid name fails closed instead of
+// returning a path that escapes the marker's agentDir scoping; the config
+// boundary validates every name at load and save, this re-check keeps every
+// future caller honest.
+func KimiAuthRegionInstanceRejectionPath(agentDir, instance string) (string, error) {
+	if !ValidProviderInstanceName(instance) {
+		return "", fmt.Errorf("kimi region-rejection instance name %q is not a valid provider-instance name", instance)
+	}
+	return filepath.Join(agentDir, "kimi_auth_region_rejection_"+instance+".json"), nil
+}
+
+// ValidProviderInstanceName reports whether s is a legal typed-instance
+// name (an ASCII letter followed by letters, digits, underscores or
+// hyphens) — the contract ValidateProviderInstanceNames enforces on the
+// config sections and every per-instance artifact path derives from.
+func ValidProviderInstanceName(s string) bool {
+	return validProviderInstanceName(s)
 }
 
 // DatabasePath returns the fixed SQLite database path.
@@ -437,9 +470,12 @@ func GitConfigSnapshotsDir(agentDir string) string {
 }
 
 // DiagnosticsDir stores on-demand diagnostic bundles the user explicitly
-// collected from the UI (the vector-index "Collect diagnostics" action) —
-// evidence the user asked for, never automatic output; lazily created by the
-// writer. Files carry a UTC timestamp in the name and are owned by the user.
+// collected: the app-level bundle (the Settings → General "Collect
+// diagnostics" action, the DumpDiagnostics RPC, or SIGUSR1 — see
+// specs/domains/diagnostics.md) and the vector-index "Collect diagnostics"
+// action. Evidence the user asked for, never automatic output; lazily created
+// by the writer (0755). Files carry a UTC timestamp in the name, are written
+// 0600 and are owned by the user.
 func DiagnosticsDir(agentDir string) string {
 	return filepath.Join(agentDir, "diagnostics")
 }
