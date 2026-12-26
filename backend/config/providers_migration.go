@@ -106,14 +106,54 @@ func unwrapAliasNode(node *yaml.Node) *yaml.Node {
 // A top-level auth key holding a non-mapping value is diagnosed first
 // (providerAuthShapeError): the wrapped singleton would hand it to the
 // auth struct's decode, which fails naming neither the section nor the
-// key — and an anthropic section loses the key outright.
+// key — and an anthropic section loses the key outright. An llm-level
+// merge key (`<<`) is expanded before the scan: the merge feeds the plain
+// decode the anchor mapping's own nodes, so singleton-shaped provider
+// sections inside the anchor must be classified and rewritten in place or
+// they reach the decode unwrapped and die with raw type errors naming
+// neither the section nor the merge key.
 func rewriteLegacyProviderSections(node *yaml.Node) ([]string, error) {
-	if node == nil || node.Kind != yaml.MappingNode {
+	return rewriteLegacyProviderSectionsNode(node, map[*yaml.Node]bool{})
+}
+
+// rewriteLegacyProviderSectionsNode is the recursive body of
+// rewriteLegacyProviderSections. visited guards alias cycles (a
+// self-referencing anchor is pathological but must not loop forever): an
+// anchor already walked is skipped — its pairs were rewritten by the
+// first visit, and the shared nodes make the rewrite visible to every
+// later reference.
+func rewriteLegacyProviderSectionsNode(node *yaml.Node, visited map[*yaml.Node]bool) ([]string, error) {
+	if node == nil || node.Kind != yaml.MappingNode || visited[node] {
 		return nil, nil
 	}
+	visited[node] = true
 	var migrated map[string]bool
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode, valueNode := node.Content[i], unwrapAliasNode(node.Content[i+1])
+		if keyNode.Value == "<<" {
+			// yaml.v3's merge rules: the merge value is a mapping (literal
+			// or alias) or a sequence of mappings merged in order; anything
+			// else is the decode's own error, unchanged from before the
+			// typed schema.
+			merged := []*yaml.Node{valueNode}
+			if valueNode.Kind == yaml.SequenceNode {
+				merged = valueNode.Content
+			}
+			for _, entry := range merged {
+				entry = unwrapAliasNode(entry)
+				names, err := rewriteLegacyProviderSectionsNode(entry, visited)
+				if err != nil {
+					return nil, err
+				}
+				for _, name := range names {
+					if migrated == nil {
+						migrated = make(map[string]bool, 1)
+					}
+					migrated[name] = true
+				}
+			}
+			continue
+		}
 		if !slices.Contains(legacyProviderSectionOrder, keyNode.Value) {
 			continue
 		}
@@ -194,11 +234,16 @@ func isLegacyProviderSection(node *yaml.Node) bool {
 // the wrapped singleton's auth decode naming neither the section nor the
 // key (an anthropic section loses the key outright — its singleton record
 // has no auth field), and an anthropic auth mapping alongside singleton
-// fields is dropped by the same wrap decode. nil when every top-level auth
-// value survives its section's shape: a mapping under auth is the
-// chatgpt/kimi singleton auth record, or a legal map-form instance named
-// "auth" (the only auth shape an anthropic section without singleton
-// fields may carry).
+// fields is dropped by the same wrap decode. A YAML-null auth (`auth:`
+// empty, `auth: null`/`~`, an alias to a null anchor) is not a violation:
+// it is an unset key that decoded to the zero auth record before the typed
+// schema — and still does inside a map-form instance record — so refusing
+// it would break a previously-loading hand-edited config with a message
+// that misdescribes the input ("holds a scalar or sequence" — nothing is
+// held). nil when every top-level auth value survives its section's shape:
+// a mapping under auth is the chatgpt/kimi singleton auth record, or a
+// legal map-form instance named "auth" (the only auth shape an anthropic
+// section without singleton fields may carry).
 func providerAuthShapeError(section string, node *yaml.Node) error {
 	node = unwrapAliasNode(node)
 	if node == nil || node.Kind != yaml.MappingNode {
@@ -222,6 +267,12 @@ func providerAuthShapeError(section string, node *yaml.Node) error {
 		}
 	}
 	if authValue == nil {
+		return nil
+	}
+	if authValue.Kind == yaml.ScalarNode && authValue.Tag == "!!null" {
+		// An unambiguous unset, not a shape violation — let the wrapped
+		// singleton decode produce the zero auth record, as it does for a
+		// map-form instance record.
 		return nil
 	}
 	switch section {
@@ -260,7 +311,7 @@ func providerAuthShapeError(section string, node *yaml.Node) error {
 // auth record) standing alongside map-form instance records named like
 // singleton fields: decoding such a section as the map form cannot work
 // faithfully, and the YAML error that would surface instead names neither
-// the section nor the offending key — before ADR-169 the non-strict decode
+// the section nor the offending key — before ADR-171 the non-strict decode
 // silently ignored such fields, so a migrated config file is the likeliest
 // source. nil when the section carries no singleton fields and every
 // unknown key holds a mapping (a pure map-form section — the decode
@@ -474,7 +525,7 @@ func quotedNameList(keys []string) string {
 //
 // The legacy singletons were already rewritten at decode; only their
 // warnings remain. A rewritten singleton that carries no credential, no
-// enabled models and no subscription oauth mode is the pre-ADR-169 default
+// enabled models and no subscription oauth mode is the pre-ADR-171 default
 // record the operator never filled in: its same-named typed instance is
 // dropped instead of materialized — the user creates the provider
 // themselves once it is needed — silently when the record was pristine,
@@ -500,7 +551,7 @@ func migrateLegacyProviders(cfg *Config) []string {
 
 	// The unconfigured-singleton rule, per rewritten section (canonical
 	// order): a record with no credential, no enabled models and no
-	// subscription oauth mode is the pre-ADR-169 default the operator never
+	// subscription oauth mode is the pre-ADR-171 default the operator never
 	// filled in — no typed instance is materialized for it, the user
 	// creates the provider themselves once it is needed. A pristine drop is
 	// silent; non-default knobs warn (nothing the operator wrote disappears
@@ -603,7 +654,7 @@ func migrateLegacyProviders(cfg *Config) []string {
 // rewritten section's own-named instance. Configured — a credential, an
 // enabled model, or (chatgpt / kimi) a subscription oauth mode — keeps the
 // instance; the caller emits the ordinary migration warning. Unconfigured
-// is the pre-ADR-169 default record the operator never filled in: the
+// is the pre-ADR-171 default record the operator never filled in: the
 // instance is deleted from the section map (in memory only — the first
 // save persists the map shape without it), and the caller warns only when
 // knobSummary names a non-default knob (D6: a pristine drop is silent). A
@@ -775,7 +826,7 @@ func DefaultModelShadowPinWarnings(c *LLMConfig) []string {
 // included — so a full-replacement save (UpdateLLMConfig's five section
 // maps) cannot name it: dropping it would silently delete operator data the
 // shadowing contract keeps byte-for-byte until the typed instance is removed
-// or renamed (ADR-169). The copy is the exact persisted record; an entry the
+// or renamed (ADR-171). The copy is the exact persisted record; an entry the
 // request DOES name under the same key is addressed normally and replaces it.
 func (c *LLMConfig) CarryShadowedCompatible(prev *LLMConfig) {
 	if c == nil || prev == nil {

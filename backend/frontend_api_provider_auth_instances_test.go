@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/v0lka/c0wrk/backend/config"
 	"github.com/v0lka/c0wrk/backend/providerauth"
@@ -432,5 +433,115 @@ func TestUpdateLLMConfig_CascadeRollbackRepersistsRestoredConfig(t *testing.T) {
 	f.configMu.Unlock()
 	if !memOK || memModel != "chatgpt/gpt-5.5" {
 		t.Errorf("memory after rollback diverges from disk: work present %t, default_model %q", memOK, memModel)
+	}
+}
+
+// TestProviderAuthStates_RemoveIfIdleLockOrder pins removeIfIdle's lock
+// order: the state mutex is taken FIRST and held across the registry delete
+// (st.mu → s.mu, the order every ownership re-check under st.mu already
+// uses), so it cannot deadlock against an ownership site that holds st.mu
+// while reaching owns() → lookup() → s.mu. With the inverted
+// (registry-first) order the pair below forms the circular wait —
+// removeIfIdle parked on st.mu while holding s.mu, the ownership re-check
+// parked on s.mu — that hung every later registry access until restart.
+// The bounded watchdog detects the hang; a race run cannot (a deadlock is
+// not a race report).
+func TestProviderAuthStates_RemoveIfIdleLockOrder(t *testing.T) {
+	s := &providerAuthStates{}
+	st := s.ensure("x")
+
+	// The ownership site: hold the state lock across the re-check, exactly
+	// as startProviderSignIn's owned() guard and the restore's stillOwned()
+	// closures do.
+	st.mu.Lock()
+	ownedDone := make(chan bool, 1)
+	go func() {
+		ownedDone <- s.owns("x", st)
+		st.mu.Unlock()
+	}()
+
+	// The vanished-instance withdraw racing it.
+	idleDone := make(chan bool, 1)
+	go func() {
+		idleDone <- s.removeIfIdle("x", st)
+	}()
+
+	select {
+	case <-ownedDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ownership re-check deadlocked against removeIfIdle (registry mutex held while waiting for the state mutex)")
+	}
+	select {
+	case removed := <-idleDone:
+		if !removed {
+			t.Fatal("removeIfIdle refused the idle state it was holding the state lock across")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("removeIfIdle deadlocked against the state lock holder's ownership re-check")
+	}
+	if _, ok := s.lookup("x"); ok {
+		t.Error("the idle state survived removeIfIdle")
+	}
+}
+
+// TestProviderAuth_RemovedAPIKeyInstanceRestoreKeepsCredential pins the
+// restore race's keep-half: an api_key-mode instance removed while its
+// restore is still inside the (unbounded) keychain read keeps its on-disk
+// credential. The save's dropVanished contract keeps a non-oauth
+// instance's credential, and the save's own cascade was a nil-manager
+// no-op against the in-flight restore — so the restore's vanish branch
+// must not complete a sign-out the removal never asked for: a later
+// re-created same-named oauth-mode instance would otherwise find nothing
+// to restore, with a log line as the only trace.
+func TestProviderAuth_RemovedAPIKeyInstanceRestoreKeepsCredential(t *testing.T) {
+	f, _, rec := newChatGPTAuthTestAPI(t)
+	mw := &fakeChatGPTManager{signedIn: true,
+		identity: &providerauth.Identity{Email: "work@example.com"}}
+
+	f.chatgptAuths.ensure("chatgpt").newManagerFn = func() (chatGPTAuthManager, error) {
+		return &fakeChatGPTManager{}, nil
+	}
+	// "work" keeps the section's api_key default mode (no explicit
+	// Auth.Mode) — the exact fixture the oauth twin flips to oauth.
+	f.configMu.Lock()
+	f.config.LLM.ChatGPT["work"] = config.ChatGPTConfig{Models: []string{"gpt-5.5"}}
+	f.configMu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	f.chatgptAuths.ensure("work").newManagerFn = func() (chatGPTAuthManager, error) {
+		close(entered)
+		<-release
+		return mw, nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.Lifecycle().InitChatGPTAuth()
+	}()
+	<-entered
+
+	// The save, in the window: the config commits the removal and the
+	// sync drops the state while the restore is still inside its keychain
+	// read.
+	f.configMu.Lock()
+	delete(f.config.LLM.ChatGPT, "work")
+	f.configMu.Unlock()
+	f.chatgptAuths.remove("work")
+
+	close(release)
+	<-done
+
+	if mw.signOutCalls != 0 {
+		t.Errorf("api_key-mode removal's restore signed the credential out: %d calls, want 0", mw.signOutCalls)
+	}
+	if _, ok := f.chatgptAuths.lookup("work"); ok {
+		t.Error("the removed instance's state reappeared in the registry")
+	}
+	for _, pair := range rec.instanceStates() {
+		if pair == "work:success" {
+			t.Errorf("a success event was emitted for the removed instance; captured: %v", rec.instanceStates())
+		}
 	}
 }

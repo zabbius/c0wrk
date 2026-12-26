@@ -623,6 +623,28 @@ func TestValidateProviderInstanceNames(t *testing.T) {
 		}
 	})
 
+	t.Run("case-variant typed names fail", func(t *testing.T) {
+		src := `llm:
+  default_model: "Work/m"
+  kimi:
+    Work:
+      api_key: "k"
+      models: ["m"]
+    work:
+      api_key: "k2"
+      models: ["m"]
+`
+		_, err := LoadWithResult(writeConfigYAML(t, src))
+		if err == nil {
+			t.Fatal("typed instance names differing only in case must fail validation")
+		}
+		for _, want := range []string{`differ only in case`, `"Work"`, `"work"`, "llm.kimi"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %v, want it to mention %q", err, want)
+			}
+		}
+	})
+
 	t.Run("compatible duplicate across sections fails", func(t *testing.T) {
 		src := `llm:
   default_model: "anthropic/m"
@@ -710,7 +732,7 @@ func TestUnmarshalYAML_MapShapeRoundTrip(t *testing.T) {
 // ambiguous-singleton diagnosis: a section carrying the singleton fields
 // alongside a key the singleton shape does not define fails the load with
 // an error naming the section, the offending key and the map-form remedy.
-// Before ADR-169 the non-strict decode silently ignored such fields, so a
+// Before ADR-171 the non-strict decode silently ignored such fields, so a
 // pre-migration file is the likeliest source of this shape — and decoding
 // it as the map form would surface only "cannot unmarshal !!str into
 // config.AnthropicConfig", naming neither.
@@ -1060,7 +1082,7 @@ func TestIsLegacyProviderSection_AuthValuesAreScalars(t *testing.T) {
 // a mapping), so the load fails naming the section and the key even though
 // the section carries no singleton fields — decoding it as the map form
 // would surface only "cannot unmarshal !!str into config.KimiConfig",
-// naming neither, and the pre-ADR-169 decode silently ignored the key
+// naming neither, and the pre-ADR-171 decode silently ignored the key
 // outright.
 func TestMigrateLegacyProviders_StrayScalarNamesTheKey(t *testing.T) {
 	for _, tc := range []struct{ name, section, key, record string }{
@@ -1108,7 +1130,7 @@ func TestMigrateLegacyProviders_MapFormUnknownKeyMappingStillLoads(t *testing.T)
 
 // The unconfigured-singleton rule (migrateLegacyProviders): a rewritten
 // singleton carrying no credential, no enabled models and no subscription
-// oauth mode is the pre-ADR-169 default record the operator never filled
+// oauth mode is the pre-ADR-171 default record the operator never filled
 // in — NO typed instance is materialized for it, the user creates the
 // provider themselves once it is needed. The tests below drive the real
 // load pipeline: a pristine drop is silent, a knob-only drop warns, and a
@@ -1346,5 +1368,93 @@ func TestMigrateLegacyProviders_MapFormNeverDropped(t *testing.T) {
 	inst, ok := result.Config.LLM.Kimi["kimi"]
 	if !ok || inst.APIKey != "" || len(inst.Models) != 0 {
 		t.Errorf("map-form kimi instance = (%+v, present %t), want it kept untouched", inst, ok)
+	}
+}
+
+// TestMigrateLegacyProviders_NullAuthLoads pins the YAML-null auth rule:
+// `auth:` empty, `auth: null` and `auth: ~` in a legacy singleton are an
+// unset key, not a shape violation — before the typed schema they decoded
+// to the zero auth record (and they still do inside a map-form instance
+// record), so the migration must let the wrapped singleton decode produce
+// that zero record instead of load-stopping with the scalar/sequence
+// diagnosis that names a value which is not there.
+func TestMigrateLegacyProviders_NullAuthLoads(t *testing.T) {
+	for _, tc := range []struct{ name, section, record string }{
+		{"anthropic empty", "anthropic", "api_key: \"k\"\n    models: [\"m\"]\n    auth:\n"},
+		{"anthropic null", "anthropic", "api_key: \"k\"\n    models: [\"m\"]\n    auth: null\n"},
+		{"chatgpt tilde", "chatgpt", "api_key: \"k\"\n    models: [\"m\"]\n    auth: ~\n"},
+		{"kimi empty", "kimi", "api_key: \"k\"\n    models: [\"m\"]\n    auth:\n"},
+		{"kimi null", "kimi", "api_key: \"k\"\n    models: [\"m\"]\n    auth: null\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := "llm:\n  default_model: \"" + tc.section + "/m\"\n  " + tc.section + ":\n    " + tc.record
+			result, err := LoadWithResult(writeConfigYAML(t, doc))
+			if err != nil {
+				t.Fatalf("LoadWithResult: %v — a null auth is an unset key, not a load-stop", err)
+			}
+			var instanceAPIKey string
+			switch tc.section {
+			case "anthropic":
+				instanceAPIKey = result.Config.LLM.Anthropic[tc.section].APIKey
+			case "chatgpt":
+				instanceAPIKey = result.Config.LLM.ChatGPT[tc.section].APIKey
+			case "kimi":
+				instanceAPIKey = result.Config.LLM.Kimi[tc.section].APIKey
+			}
+			if instanceAPIKey != "k" {
+				t.Errorf("migrated %s instance api_key = %q, want the singleton's \"k\"", tc.section, instanceAPIKey)
+			}
+		})
+	}
+}
+
+// TestMigrateLegacyProviders_LLMMergeKeySingletons pins the llm-level
+// merge-key expansion: a template anchored beside llm and merged in
+// through `<<` carries its singleton-shaped provider sections into the
+// plain decode through the anchor's own nodes, so the classifier must
+// classify and rewrite the anchor's pairs in place — otherwise the merged
+// singletons reach the decode unwrapped and die with raw type errors
+// naming neither the section nor the merge key. A rewritten anchor reports
+// the same one-shot migration warning a literal singleton does.
+func TestMigrateLegacyProviders_LLMMergeKeySingletons(t *testing.T) {
+	doc := `x: &x
+  chatgpt:
+    api_key: "k"
+    models: ["gpt-4o"]
+llm:
+  default_model: "chatgpt/gpt-4o"
+  <<: *x
+`
+	result, err := LoadWithResult(writeConfigYAML(t, doc))
+	if err != nil {
+		t.Fatalf("LoadWithResult: %v — an llm-level merge key carrying a singleton section must migrate, not die in the decode", err)
+	}
+	instance := result.Config.LLM.ChatGPT["chatgpt"]
+	if instance.APIKey != "k" || len(instance.Models) != 1 || instance.Models[0] != "gpt-4o" {
+		t.Errorf("merged singleton decoded to %+v, want the api_key/models record", instance)
+	}
+	warned := false
+	for _, warning := range result.LoadErrors {
+		warned = warned || strings.Contains(warning, `llm.chatgpt was written in the retired singleton shape`)
+	}
+	if !warned {
+		t.Errorf("load warnings %v do not name the merged singleton's migration", result.LoadErrors)
+	}
+
+	// The sequence form expands each anchored mapping in turn; disjoint
+	// sections keep the pin off yaml.v3's intra-sequence precedence.
+	doc = `a: &a
+  chatgpt:
+    api_key: "k"
+    models: ["gpt-4o"]
+b: &b
+  kimi:
+    api_key: "moonshot-key"
+llm:
+  default_model: "chatgpt/gpt-4o"
+  <<: [*a, *b]
+`
+	if _, err := LoadWithResult(writeConfigYAML(t, doc)); err != nil {
+		t.Fatalf("LoadWithResult (sequence merge): %v", err)
 	}
 }

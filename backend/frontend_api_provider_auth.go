@@ -47,6 +47,18 @@ type providerAuthState struct {
 	initError string
 	restoring bool
 
+	// authMode is the instance's config auth mode captured at the last
+	// known-configured moment (the restore call sites read the live
+	// config before the unbounded keychain read starts, and every config
+	// save's registry sync re-reads it for every configured instance).
+	// The restore's vanish branch consults it because at that point the
+	// live config no longer carries the instance: an oauth-mode removal's
+	// save cascade is a nil-manager no-op against an in-flight restore, so
+	// the vanish branch completes it, while a non-oauth removal
+	// deliberately keeps its credential on disk (the dropVanished
+	// contract).
+	authMode string
+
 	inFlight        bool
 	cancel          context.CancelFunc
 	runDone         chan struct{}
@@ -133,26 +145,32 @@ func (s *providerAuthStates) remove(name string) {
 
 // removeIfIdle drops the named state from the registry only while it still
 // resolves to st and st is idle — no manager, no restore, no in-flight
-// flow, no region rebind. Holding the registry lock across the emptiness
-// re-check and the delete closes the check-then-act window a lookup+remove
-// pair would leave: a sign-in start that slipped in between either sets
-// inFlight before the re-check reads it (the delete is refused) or finds
-// its state deleted from under it (its owned() start guard refuses). The
-// auth RPCs' vanished-instance re-check uses this so the withdraw can only
-// ever take the empty shell ensure() just created — a state that is live
-// belongs to dropVanished's teardown (flowEpoch bump, cancel-and-join,
-// remove), and an unconditional remove would orphan exactly what that
-// cascade exists to conclude.
+// flow, no region rebind. Holding the state lock across the emptiness
+// check and the registry delete closes the check-then-act window a
+// lookup+remove pair would leave: a sign-in start that slipped in between
+// either sets inFlight before the check reads it (the delete is refused)
+// or finds its state deleted from under it (its owned() start guard
+// refuses). The state lock is taken FIRST and held across the registry
+// delete — the st.mu → s.mu order every ownership re-check under st.mu
+// already uses (startProviderSignIn's owned(), the restore's stillOwned()
+// closures reaching owns() → lookup()) — so the registry mutex is never
+// held while waiting for a state mutex and the two critical sections can
+// never form the circular wait an s.mu → st.mu acquisition would invite.
+// The auth RPCs' vanished-instance re-check uses this so the withdraw can
+// only ever take the empty shell ensure() just created — a state that is
+// live belongs to dropVanished's teardown (flowEpoch bump,
+// cancel-and-join, remove), and an unconditional remove would orphan
+// exactly what that cascade exists to conclude.
 func (s *providerAuthStates) removeIfIdle(name string, st *providerAuthState) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.states[name] != st {
+	st.mu.Lock()
+	if st.manager != nil || st.restoring || st.inFlight || st.rebinding {
+		st.mu.Unlock()
 		return false
 	}
-	st.mu.Lock()
-	idle := st.manager == nil && !st.restoring && !st.inFlight && !st.rebinding
-	st.mu.Unlock()
-	if !idle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer st.mu.Unlock()
+	if s.states[name] != st {
 		return false
 	}
 	delete(s.states, name)
@@ -240,6 +258,13 @@ func initProviderAuthType(
 		}
 		processed[target] = struct{}{}
 		st := states.ensure(target)
+		// Capture the config auth mode while the instance is still a live
+		// config entry — the restore's vanish branch needs it after the
+		// removal, when the live config no longer answers.
+		mode := descFn(target).authMode()
+		st.mu.Lock()
+		st.authMode = mode
+		st.mu.Unlock()
 		stillOwned := func() bool {
 			return slices.Contains(snapshot(), target) && states.owns(target, st)
 		}
@@ -260,12 +285,15 @@ func initProviderAuthType(
 // returns: a config save that raced the restore saw no manager (its
 // cascade is a nil-manager no-op) and dropped the state, so installing the
 // late manager would orphan a signed-in credential behind a removed
-// instance — it is best-effort signed out instead, with no install and no
-// event. An already-restored (or in-flight) state is left alone, so init
-// and config-save syncs can call it interchangeably; a construction
-// failure is recorded as the state's initError (the RPC refusal names it)
-// until a later restore attempt succeeds — the registry syncs retry it
-// after every save.
+// instance — it is dropped instead, with the vanish branch completing the
+// save's cascade for an oauth-mode instance (a best-effort sign-out) and
+// deliberately keeping the on-disk credential for any other mode (the
+// dropVanished contract), with no install and no event. An
+// already-restored (or in-flight) state is left alone, so init and
+// config-save syncs can call it interchangeably; a construction failure is
+// recorded as the state's initError (the RPC refusal names it) until a
+// later restore attempt succeeds — the registry syncs retry it after every
+// save.
 func (f *FrontendAPI) restoreProviderAuthState(state *providerAuthState, desc providerAuthDescriptor, stillOwned func() bool) bool {
 	if err := f.ctx().Err(); err != nil {
 		return false
@@ -312,7 +340,19 @@ func (f *FrontendAPI) restoreProviderAuthState(state *providerAuthState, desc pr
 		// nil-manager no-op ran before this lock) against the installed
 		// manager instead of dropping it, and a save that already
 		// committed makes the probe false here.
+		authMode := state.authMode
 		state.mu.Unlock()
+		if authMode != providerAuthModeOAuth {
+			// A non-oauth instance's removal deliberately keeps its
+			// credential on disk (the dropVanished contract, mirrored by
+			// the save's own cascade), and that cascade was a nil-manager
+			// no-op against this in-flight restore — so the vanish branch
+			// must not complete a sign-out the removal never asked for:
+			// the late manager is discarded, the keychain record stays
+			// exactly as the removal found it.
+			f.log().Info(desc.displayName+" instance was removed while its restore was reading the keychain; its auth mode is not oauth, so the on-disk credential is kept", "instance", state.instance)
+			return false
+		}
 		if signErr := m.SignOut(); signErr != nil {
 			f.log().Warn(desc.displayName+" subscription credential could not be cleared for the removed instance", "instance", state.instance, "error", signErr)
 		} else {
